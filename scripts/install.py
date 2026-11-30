@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,43 +23,36 @@ def copy_changed(source, destination):
     return str(destination)
 
 
-def replace_workspace(config, restoring=False, allow_missing=False):
-    layout = config["bar"]["layout"]
-    replacing = PLUGIN_ID if restoring else "omarchy.workspaces"
-    replacement = "omarchy.workspaces" if restoring else PLUGIN_ID
-    target = None
-    for wanted in (replacing, replacement):
-        for section in layout:
-            for index, item in enumerate(layout.get(section, [])):
-                if item.get("id") == wanted and target is None:
-                    target = (section, index)
-    if target is None and not allow_missing:
-        raise SystemExit("No stock workspace widget found to replace. Add Pokéspaces with omarchy plugin enable " + PLUGIN_ID)
-    for section in layout:
-        items = []
-        for index, item in enumerate(layout.get(section, [])):
-            if item.get("id") not in (replacing, replacement):
-                items.append(item)
-            elif (section, index) == target:
-                items.append(item if item.get("id") == replacement else {"id": replacement})
-        layout[section] = items
-
-
-def write_config(config):
-    SHELL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+def replace_workspace(restoring=False, allow_missing=False):
+    stock = "omarchy.workspaces"
+    replacing, replacement = (PLUGIN_ID, stock) if restoring else (stock, PLUGIN_ID)
+    config = json.loads(subprocess.check_output(["omarchy-shell", "shell", "listShellConfig"]))
+    widgets = {
+        item.get("id") if isinstance(item, dict) else item
+        for section in config["bar"]["layout"].values()
+        for item in section
+    }
+    if replacing not in widgets:
+        if replacement in widgets or allow_missing:
+            return
+        raise SystemExit("No workspace widget found to replace. Add Pokéspaces with omarchy plugin enable " + PLUGIN_ID)
     if SHELL_CONFIG.exists():
         backup = SHELL_CONFIG.with_name("shell.json.before-pokespaces-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
         shutil.copy2(SHELL_CONFIG, backup)
         print("Backed up shell settings to", backup)
-    descriptor, temporary = tempfile.mkstemp(dir=SHELL_CONFIG.parent, prefix=".pokespaces-")
-    try:
-        with os.fdopen(descriptor, "w") as output:
-            json.dump(config, output, ensure_ascii=False, indent=2)
-            output.write("\n")
-        os.replace(temporary, SHELL_CONFIG)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-    subprocess.run(["omarchy-shell", "shell", "reloadConfig"], check=True)
+    if replacement in widgets:
+        subprocess.run(["omarchy", "plugin", "disable", replacement], check=True)
+    subprocess.run(["omarchy", "bar", "set", replacing, "id", replacement], check=True)
+
+
+def rescan_for_install():
+    subprocess.run(["omarchy-shell", "shell", "rescanPlugins"], check=True)
+    for _ in range(40):
+        plugins = json.loads(subprocess.check_output(["omarchy-shell", "shell", "listPlugins"]))
+        if any(plugin["id"] == PLUGIN_ID for plugin in plugins):
+            return
+        time.sleep(0.05)
+    raise SystemExit("Omarchy did not discover " + PLUGIN_ID + " after rescanning.")
 
 
 def uninstall():
@@ -67,15 +60,7 @@ def uninstall():
         manifest = DESTINATION / "manifest.json"
         if not manifest.is_file() or json.loads(manifest.read_text()).get("id") != PLUGIN_ID:
             raise SystemExit("Refusing to remove a directory without the Pokéspaces manifest: " + str(DESTINATION))
-    if SHELL_CONFIG.exists():
-        original = SHELL_CONFIG.read_text()
-        config = json.loads(original)
-        replace_workspace(config, restoring=True, allow_missing=True)
-        for key in ("plugins", "disabledPlugins"):
-            if key in config:
-                config[key] = [entry for entry in config[key] if (entry.get("id") if isinstance(entry, dict) else entry) != PLUGIN_ID]
-        if config != json.loads(original):
-            write_config(config)
+    replace_workspace(restoring=True, allow_missing=True)
     launcher = Path.home() / ".local/bin/pokespaces"
     target = DESTINATION / "scripts/pokespaces.py"
     if launcher.is_symlink() and launcher.resolve() == target.resolve():
@@ -97,9 +82,6 @@ def main():
     if args.uninstall:
         uninstall()
         return
-    source_config = SHELL_CONFIG if SHELL_CONFIG.exists() else Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "config/omarchy/shell.json"
-    config = json.loads(source_config.read_text())
-    replace_workspace(config, restoring=args.restore)
     if not args.restore:
         subprocess.run(["omarchy", "plugin", "validate", str(ROOT)], check=True)
         launcher = Path.home() / ".local/bin/pokespaces"
@@ -111,9 +93,9 @@ def main():
         launcher.parent.mkdir(parents=True, exist_ok=True)
         if not launcher.is_symlink():
             launcher.symlink_to(target)
-        subprocess.run(["omarchy-shell", "shell", "rescanPlugins"], check=True)
+        rescan_for_install()
 
-    write_config(config)
+    replace_workspace(restoring=args.restore)
     print("Restored workspace numbers." if args.restore else "Installed Pokéspaces. Right-click a slot to edit your party.")
 
 
